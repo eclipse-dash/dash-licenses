@@ -42,9 +42,14 @@ public class LicenseSupport {
 
 	@Inject
 	public void init() {
-		httpClientService.get(settings.getApprovedLicensesUrl(), "application/json", response -> {
+		String url = settings.getApprovedLicensesUrl();
+		int status = httpClientService.get(url, "application/json", response -> {
 			approvedLicenses = getApprovedLicenses(new InputStreamReader(response));
 		});
+		if (approvedLicenses == null) {
+			throw new IllegalStateException(
+					"Unable to retrieve the list of approved licenses from " + url + " (HTTP status " + status + ")");
+		}
 	}
 
 	private Map<String, String> getApprovedLicenses(Reader contentReader) {
