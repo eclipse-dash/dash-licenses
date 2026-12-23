@@ -16,17 +16,28 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.text.MessageFormat;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.apache.maven.artifact.Artifact;
 import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Dependency;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.plugin.MojoFailureException;
+import org.apache.maven.plugin.logging.Log;
 import org.apache.maven.plugins.annotations.Component;
 import org.apache.maven.plugins.annotations.LifecyclePhase;
 import org.apache.maven.plugins.annotations.Mojo;
@@ -61,6 +72,11 @@ public class LicenseCheckMojo extends AbstractArtifactFilteringMojo {
 	// @FIXME Refactor
 	// @see MavenIdParser::P2_GROUPID_PREFIX
 	private static final String P2_GROUPID_PREFIX = "p2.";
+	private static final String TYCHO_ARTIFACT_DESCRIPTOR_CLASS = "org.eclipse.tycho.ArtifactDescriptor";
+	private static final String P2_INSTALLABLE_UNIT_CLASS = "org.eclipse.equinox.p2.metadata.IInstallableUnit";
+	private static final String PROP_WRAPPED_GROUP_ID = "maven-wrapped-groupId";
+	private static final String PROP_WRAPPED_ARTIFACT_ID = "maven-wrapped-artifactId";
+	private static final String PROP_WRAPPED_VERSION = "maven-wrapped-version";
 	/**
 	 * Optionally process the request within the context of an Eclipse Foundation
 	 * project. (E.g., technology.dash)
@@ -196,8 +212,32 @@ public class LicenseCheckMojo extends AbstractArtifactFilteringMojo {
 
 		// Get filtered list of project dependencies for all modules in the reactor
 		Set<Artifact> filteredArtifacts = new HashSet<>();
+		Map<Artifact, Set<IContentId>> wrappedCandidates = new HashMap<>();
+		TychoMetadataAccessor tychoMetadata = null;
+		boolean tychoLookupAttempted = false;
 		for (MavenProject project : reactorProjects) {
-			filteredArtifacts.addAll(filterArtifacts(project.getArtifacts()));
+			Set<Artifact> projectArtifacts = filterArtifacts(project.getArtifacts());
+			filteredArtifacts.addAll(projectArtifacts);
+			List<Dependency> projectDependencies = project.getDependencies();
+			if (projectDependencies == null || projectDependencies.isEmpty()) {
+				continue;
+			}
+			for (Artifact artifact : projectArtifacts) {
+				if (artifact.getGroupId() == null || !artifact.getGroupId().startsWith(P2_GROUPID_PREFIX)) {
+					continue;
+				}
+				if (!tychoLookupAttempted) {
+					tychoLookupAttempted = true;
+					tychoMetadata = TychoMetadataAccessor.create(getLog());
+				}
+				if (tychoMetadata == null) {
+					continue;
+				}
+				Set<IContentId> ids = tychoMetadata.findWrappedContentIds(artifact, projectDependencies);
+				if (!ids.isEmpty()) {
+					wrappedCandidates.computeIfAbsent(artifact, k -> new LinkedHashSet<>()).addAll(ids);
+				}
+			}
 		}
 
 		if (getLog().isDebugEnabled()) {
@@ -206,8 +246,16 @@ public class LicenseCheckMojo extends AbstractArtifactFilteringMojo {
 		}
 
 		// Adapt dependency artifacts to dash content IDs
-		List<IContentId> deps = new ArrayList<>();
+		Set<IContentId> deps = new LinkedHashSet<>();
 		filteredArtifacts.stream().sorted().forEach(a -> {
+			IContentId wrappedId = getUniqueWrappedContentId(a, wrappedCandidates.get(a));
+			if (wrappedId != null) {
+				if (getLog().isDebugEnabled()) {
+					getLog().debug("Mapped Tycho-wrapped artifact " + a + " to " + wrappedId);
+				}
+				deps.add(wrappedId);
+				return;
+			}
 			// FIXME Refactor. This is duplicated from MavenIdParser
 			String type = a.getGroupId().startsWith(P2_GROUPID_PREFIX) ? "p2" : "maven";
 			// TODO deps are not necessarily from orbit or maven central
@@ -292,6 +340,147 @@ public class LicenseCheckMojo extends AbstractArtifactFilteringMojo {
 
 		return new MavenProxySettings(proxyServer.getProtocol(), proxyServer.getHost(), proxyServer.getPort(), proxyServer.getUsername(),
 				proxyServer.getPassword(), securityDispatcher, getLog());
+	}
+
+	private IContentId getUniqueWrappedContentId(Artifact artifact, Set<IContentId> candidates) {
+		if (candidates == null || candidates.isEmpty()) {
+			return null;
+		}
+		if (candidates.size() > 1) {
+			getLog().debug("Skipping ambiguous Tycho wrapped coordinates for " + artifact + ": " + candidates);
+			return null;
+		}
+		return candidates.iterator().next();
+	}
+
+	/**
+	 * Reflectively accesses Tycho's {@code org.eclipse.tycho.ArtifactDescriptor}
+	 * and p2's {@code org.eclipse.equinox.p2.metadata.IInstallableUnit} public
+	 * interfaces to read original Maven coordinates for Tycho-wrapped bundles
+	 * without adding Tycho/p2 dependencies (keeping Dash Java 11 compatible).
+	 */
+	private static final class TychoMetadataAccessor {
+		private final Class<?> artifactDescriptorClass;
+		private final Class<?> installableUnitClass;
+		private final Method getInstallableUnits;
+		private final Method getProperties;
+		private final Log log;
+
+		private TychoMetadataAccessor(Class<?> artifactDescriptorClass, Class<?> installableUnitClass,
+				Method getInstallableUnits, Method getProperties, Log log) {
+			this.artifactDescriptorClass = artifactDescriptorClass;
+			this.installableUnitClass = installableUnitClass;
+			this.getInstallableUnits = getInstallableUnits;
+			this.getProperties = getProperties;
+			this.log = log;
+		}
+
+		static TychoMetadataAccessor create(Log log) {
+			ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+			if (classLoader == null) {
+				return null;
+			}
+			try {
+				Class<?> artifactDescriptorClass = Class.forName(TYCHO_ARTIFACT_DESCRIPTOR_CLASS, false, classLoader);
+				Class<?> installableUnitClass = Class.forName(P2_INSTALLABLE_UNIT_CLASS, false, classLoader);
+				Method getInstallableUnits = artifactDescriptorClass.getMethod("getInstallableUnits");
+				Method getProperties = installableUnitClass.getMethod("getProperties");
+				return new TychoMetadataAccessor(artifactDescriptorClass, installableUnitClass,
+						getInstallableUnits, getProperties, log);
+			} catch (ClassNotFoundException e) {
+				log.debug("Tycho/p2 metadata classes not available; skipping wrapped artifact lookup.");
+				return null;
+			} catch (NoSuchMethodException | LinkageError | SecurityException e) {
+				log.debug("Unable to initialize Tycho metadata accessor: " + e.getMessage());
+				return null;
+			}
+		}
+
+		Set<IContentId> findWrappedContentIds(Artifact artifact, List<Dependency> dependencies) {
+			Set<IContentId> matches = new LinkedHashSet<>();
+			for (Dependency dependency : dependencies) {
+				if (dependency == null || !artifactDescriptorClass.isInstance(dependency)) {
+					continue;
+				}
+				if (!matchesArtifact(artifact, dependency)) {
+					continue;
+				}
+				extractWrappedContentIds(dependency, matches);
+			}
+			return matches;
+		}
+
+		private boolean matchesArtifact(Artifact artifact, Dependency dependency) {
+			if (!Objects.equals(artifact.getGroupId(), dependency.getGroupId())
+					|| !Objects.equals(artifact.getArtifactId(), dependency.getArtifactId())) {
+				return false;
+			}
+			if (!Objects.equals(artifact.getBaseVersion(), dependency.getVersion())
+					&& !Objects.equals(artifact.getVersion(), dependency.getVersion())) {
+				return false;
+			}
+			if (!Objects.equals(artifact.getType(), dependency.getType())) {
+				return false;
+			}
+			if (!normalize(artifact.getClassifier()).equals(normalize(dependency.getClassifier()))) {
+				return false;
+			}
+			String systemPath = dependency.getSystemPath();
+			File artifactFile = artifact.getFile();
+			if (systemPath != null && !systemPath.isBlank() && artifactFile != null) {
+				try {
+					Path depPath = Paths.get(systemPath).toAbsolutePath().normalize();
+					Path artPath = artifactFile.toPath().toAbsolutePath().normalize();
+					if (!depPath.equals(artPath)) {
+						return false;
+					}
+				} catch (InvalidPathException e) {
+					log.debug("Could not compare artifact file path with dependency systemPath: " + systemPath);
+					return false;
+				}
+			}
+			return true;
+		}
+
+		private void extractWrappedContentIds(Dependency dependency, Set<IContentId> target) {
+			try {
+				Object result = getInstallableUnits.invoke(dependency);
+				if (!(result instanceof Collection<?>)) {
+					return;
+				}
+				for (Object unit : (Collection<?>) result) {
+					if (unit == null || !installableUnitClass.isInstance(unit)) {
+						continue;
+					}
+					Object propsObj = getProperties.invoke(unit);
+					if (!(propsObj instanceof Map<?, ?>)) {
+						continue;
+					}
+					Map<?, ?> props = (Map<?, ?>) propsObj;
+					String groupId = getNonBlankProperty(props, PROP_WRAPPED_GROUP_ID);
+					String artifactId = getNonBlankProperty(props, PROP_WRAPPED_ARTIFACT_ID);
+					String version = getNonBlankProperty(props, PROP_WRAPPED_VERSION);
+					if (groupId != null && artifactId != null && version != null) {
+						target.add(ContentId.getContentId("maven", "mavencentral", groupId, artifactId, version));
+					}
+				}
+			} catch (ReflectiveOperationException | LinkageError | SecurityException e) {
+				log.debug("Failed to read Tycho metadata for dependency " + dependency + ": " + e.getMessage());
+			}
+		}
+
+		private static String getNonBlankProperty(Map<?, ?> properties, String key) {
+			Object value = properties.get(key);
+			if (!(value instanceof String)) {
+				return null;
+			}
+			String trimmed = ((String) value).trim();
+			return trimmed.isEmpty() ? null : trimmed;
+		}
+
+		private static String normalize(String value) {
+			return value == null ? "" : value.trim();
+		}
 	}
 
 }

@@ -182,6 +182,12 @@ SPDX-FileCopyrightText = "2022 Red Hat"
 SPDX-License-Identifier = "EPL-2.0"
 
 [[annotations]]
+path = "maven-plugin/src/it/**/META-INF/MANIFEST.MF"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 The Eclipse Foundation and others"
+SPDX-License-Identifier = "EPL-2.0"
+
+[[annotations]]
 path = "CHANGELOG.md"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2023 The Eclipse Foundation"

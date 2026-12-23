@@ -1,0 +1,48 @@
+/*************************************************************************
+ * Copyright (c) 2026 The Eclipse Foundation and others
+ *
+ * This program and the accompanying materials are made available under
+ * the terms of the Eclipse Public License 2.0 which accompanies this
+ * distribution, and is available at https://www.eclipse.org/legal/epl-2.0
+ *
+ * SPDX-License-Identifier: EPL-2.0
+ *************************************************************************/
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+
+try
+{
+    File summary = new File( basedir, "DEPS" );
+    System.out.println( "Checking for existence of " + summary );
+    if ( !summary.isFile() )
+    {
+        System.out.println( "FAILURE: summary file does not exist: " + summary );
+        return false;
+    }
+
+    String content = new String( Files.readAllBytes( summary.toPath() ), StandardCharsets.UTF_8 );
+    System.out.println( "Summary content:\n" + content );
+
+    String expected = "maven/mavencentral/org.ejml/ejml-ddense/0.44.0";
+    if ( !content.contains( expected ) )
+    {
+        System.out.println( "FAILURE: expected coordinate not found: " + expected );
+        return false;
+    }
+
+    String unexpected = "p2/orbit/p2.eclipse.plugin/wrapped.org.ejml.ejml-ddense/0.44.0";
+    if ( content.contains( unexpected ) )
+    {
+        System.out.println( "FAILURE: unexpected synthetic P2 coordinate found: " + unexpected );
+        return false;
+    }
+}
+catch( Throwable t )
+{
+    t.printStackTrace();
+    return false;
+}
+
+return true;
